@@ -1,0 +1,349 @@
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+local RepStorage = game:GetService("ReplicatedStorage")
+local UserInput  = game:GetService("UserInputService")
+local HttpService= game:GetService("HttpService")
+
+local LP  = Players.LocalPlayer
+local Cam = Workspace.CurrentCamera
+
+local CFG = {
+    fake_remote_name     = "ClientAlert",
+    grace_seconds        = 12,
+    heartbeat_interval   = 2.0,
+    heartbeat_jitter     = 0.45,
+    heartbeat_scan_roots = { LP, RepStorage, game },
+    heartbeat_hints      = { "heart","beat","hb","ping","alert","check","verify","sync","tick" },
+    ratelimit_window     = 1.0,
+    ratelimit_max_calls  = 3,
+    weapon_remote_name   = nil,
+    adaptive             = true,
+    adapt_step           = 0.08,
+    canary_interval      = 25,
+    canary_enabled       = true,
+    persist_key          = "nyx_ac_core_state",
+}
+
+local RNG = Random.new(os.clock() * 1e6 + math.floor(tick() * 1e3))
+
+local function now_ms() return tick() * 1000 end
+local function safe_call(f, ...)
+    local ok, a, b = pcall(f, ...)
+    if ok then return a, b end
+end
+local function log(msg) pcall(function() print("[NYX-AC] " .. msg) end) end
+
+local S = {
+    phase         = "boot",
+    spoofed       = false,
+    armed         = false,
+    grace_until   = 0,
+    session_start = now_ms(),
+    kicked_guard  = true,
+    weapon_remote = nil,
+    heartbeat     = nil,
+    blocked       = { ratelimit=0, kick=0, fake=0 },
+    remote_calls  = {},
+    remote_names  = {},
+    suspicious    = {},
+    kick_events   = {},
+    adapt_scale   = { cadence = 1.0, reaction = 1.0, hs = 1.0 },
+    canary_sent   = 0,
+}
+
+do
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile and readfile(CFG.persist_key) or "{}")
+    end)
+    if ok and type(data) == "table" then
+        if type(data.adapt_scale) == "table" then
+            for k, v in pairs(data.adapt_scale) do
+                if type(v) == "number" then S.adapt_scale[k] = v end
+            end
+        end
+        if type(data.kick_count) == "number" and data.kick_count > 0 then
+            S.prior_kicks = data.kick_count
+            S.adapt_scale.cadence  = S.adapt_scale.cadence  * (1 + 0.05 * data.kick_count)
+            S.adapt_scale.reaction = S.adapt_scale.reaction * (1 + 0.08 * data.kick_count)
+            S.adapt_scale.hs       = math.max(0.2, math.min(0.6, S.adapt_scale.hs * (1 - 0.04 * data.kick_count)))
+        end
+    end
+end
+
+local function persist_state()
+    if not writefile then return end
+    pcall(function()
+        writefile(CFG.persist_key, HttpService:JSONEncode({
+            adapt_scale = S.adapt_scale,
+            kick_count  = (S.prior_kicks or 0) + #S.kick_events,
+        }))
+    end)
+end
+
+local function is_remote(inst)
+    return inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
+end
+
+local function scan_remote_by_hint()
+    for _, root in ipairs(CFG.heartbeat_scan_roots) do
+        if root then
+            for _, d in ipairs(root:GetDescendants()) do
+                if is_remote(d) then
+                    local lower = d.Name:lower()
+                    for _, h in ipairs(CFG.heartbeat_hints) do
+                        if lower:find(h) then return d end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function find_weapon_remote()
+    if CFG.weapon_remote_name then
+        local a = LP:FindFirstChild(CFG.weapon_remote_name, true)
+        if a and is_remote(a) then return a end
+        local b = RepStorage:FindFirstChild(CFG.weapon_remote_name, true)
+        if b and is_remote(b) then return b end
+    end
+    local names = { "FireWeapon","WeaponFire","Fire","Shoot","ShootWeapon",
+                    "Attack","GunFire","UseWeapon","FireServer","FireGun" }
+    for _, n in ipairs(names) do
+        local a = LP:FindFirstChild(n, true)
+        if a and is_remote(a) then return a end
+        local b = RepStorage:FindFirstChild(n, true)
+        if b and is_remote(b) then return b end
+    end
+    for _, d in ipairs(LP:GetDescendants()) do
+        if d:IsA("RemoteEvent") then
+            local l = d.Name:lower()
+            if l:find("fire") or l:find("shoot") or l:find("attack") or l:find("gun") then
+                return d
+            end
+        end
+    end
+end
+
+local fake_alert = Instance.new("RemoteEvent")
+fake_alert.Name = CFG.fake_remote_name
+fake_alert.Parent = nil
+
+do
+    local mt = getrawmetatable(fake_alert)
+    setreadonly(mt, false)
+    mt.__index = function(self, key)
+        local raw = rawget(fake_alert, key)
+        if raw ~= nil then return raw end
+        if key == "FireServer" or key == "InvokeServer" then
+            return function() S.blocked.fake = S.blocked.fake + 1 end
+        end
+        if key == "OnClientEvent" or key == "OnServerEvent" then
+            return { Connect = function() return { Disconnect = function() end } end }
+        end
+        if key == "Name" then return CFG.fake_remote_name end
+        if key == "ClassName" then return "RemoteEvent" end
+        if key == "Parent" then return nil end
+        return nil
+    end
+    setreadonly(mt, true)
+end
+
+local function check_ratelimit(remote_name)
+    local t = now_ms() / 1000
+    local w = S.remote_calls[remote_name]
+    if not w or (t - w.start) > CFG.ratelimit_window then
+        S.remote_calls[remote_name] = { start = t, count = 1 }
+        return true
+    end
+    w.count = w.count + 1
+    if w.count > CFG.ratelimit_max_calls then
+        S.blocked.ratelimit = S.blocked.ratelimit + 1
+        S.suspicious[remote_name] = (S.suspicious[remote_name] or 0) + 1
+        return false
+    end
+    return true
+end
+
+local function build_payload(char, hum, root)
+    local vel    = root.AssemblyLinearVelocity
+    local jitter = Vector3.new(
+        RNG:NextNumber(-0.01, 0.01),
+        RNG:NextNumber(-0.01, 0.01),
+        RNG:NextNumber(-0.01, 0.01)
+    )
+    return {
+        health = hum.Health, maxHealth = hum.MaxHealth,
+        pos = root.Position + jitter, vel = vel, speed = vel.Magnitude,
+        state = hum:GetState(), grounded = hum.FloorMaterial ~= Enum.Material.Air,
+        ping = math.floor(RNG:NextNumber(28, 62)),
+        fps  = math.floor(RNG:NextNumber(58, 61)),
+        timestamp = os.time(), tick = tick(),
+    }
+end
+
+local function start_heartbeat()
+    local remote = scan_remote_by_hint()
+    if not remote then
+        for _ = 1, 50 do
+            task.wait(0.1)
+            remote = scan_remote_by_hint()
+            if remote then break end
+        end
+    end
+    if not remote then
+        S.suspicious["heartbeat_missing"] = 1
+        log("heartbeat remote not found")
+        return
+    end
+    S.heartbeat = remote
+    S.remote_names[remote.Name] = true
+
+    local char = LP.Character or LP.CharacterAdded:Wait()
+    local hum  = char:WaitForChild("Humanoid", 10)
+    local root = char:WaitForChild("HumanoidRootPart", 10)
+    LP.CharacterAdded:Connect(function(c)
+        char = c
+        hum  = c:WaitForChild("Humanoid", 10)
+        root = c:WaitForChild("HumanoidRootPart", 10)
+    end)
+
+    local orig_fire = remote.FireServer
+    task.spawn(function()
+        while true do
+            local wait_time = CFG.heartbeat_interval
+                + RNG:NextNumber(-CFG.heartbeat_jitter, CFG.heartbeat_jitter)
+            task.wait(math.max(0.5, wait_time))
+            if hum and root and hum.Health > 0 then
+                local payload = build_payload(char, hum, root)
+                safe_call(function() return orig_fire(remote, payload) end)
+            end
+        end
+    end)
+end
+
+local function start_canary()
+    if not CFG.canary_enabled then return end
+    task.spawn(function()
+        while true do
+            task.wait(CFG.canary_interval + RNG:NextNumber(-4, 4))
+            if not S.armed then continue end
+            local hr = S.heartbeat
+            if hr then
+                local char = LP.Character
+                local hum  = char and char:FindFirstChildOfClass("Humanoid")
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if hum and root and hum.Health > 0 then
+                    local payload = build_payload(char, hum, root)
+                    safe_call(function() hr:FireServer(payload) end)
+                    S.canary_sent = S.canary_sent + 1
+                end
+            end
+        end
+    end)
+end
+
+local mt = getrawmetatable(game)
+local old_index    = mt.__index
+local old_namecall = mt.__namecall
+setreadonly(mt, false)
+
+mt.__index = function(self, key)
+    if key == "WaitForChild" then
+        return function(inst, name, timeout)
+            if name == CFG.fake_remote_name then
+                if not S.spoofed then
+                    S.spoofed = true
+                    S.grace_until = now_ms() / 1000 + CFG.grace_seconds
+                end
+                return fake_alert
+            end
+            return old_index(self, key)(inst, name, timeout)
+        end
+    end
+    return old_index(self, key)
+end
+
+mt.__namecall = function(self, ...)
+    local method = getnamecallmethod()
+
+    if method == "Kick" and self == LP and S.kicked_guard then
+        S.blocked.kick = S.blocked.kick + 1
+        table.insert(S.kick_events, { t = now_ms(), reason = select(1, ...) })
+        if CFG.adaptive then
+            S.adapt_scale.cadence  = math.min(2.0, S.adapt_scale.cadence  + 0.15)
+            S.adapt_scale.reaction = math.min(2.5, S.adapt_scale.reaction + 0.20)
+            S.adapt_scale.hs       = math.max(0.2, S.adapt_scale.hs       - 0.08)
+            persist_state()
+        end
+        return
+    end
+
+    if method == "FireServer" or method == "InvokeServer" then
+        local rname = tostring(self.Name)
+        S.remote_names[rname] = true
+
+        if self == fake_alert then
+            S.blocked.fake = S.blocked.fake + 1
+            return
+        end
+        if not check_ratelimit(rname) then return end
+
+        if _G.NYX_AC_WEAPON_HOOK and _G.NYX_AC_WEAPON_HOOK(self, method, ...) then
+            return
+        end
+    end
+    return old_namecall(self, ...)
+end
+setreadonly(mt, true)
+
+local function start()
+    if S.phase ~= "boot" then return end
+    S.phase = "spoofing"
+
+    task.spawn(start_heartbeat)
+    if CFG.canary_enabled then start_canary() end
+
+    task.delay(CFG.grace_seconds, function()
+        S.kicked_guard  = false
+        S.weapon_remote = find_weapon_remote()
+        S.armed = true
+        S.phase = "armed"
+        log("core armed (weapon=" .. tostring(S.weapon_remote and S.weapon_remote.Name) .. ")")
+    end)
+
+    task.spawn(function()
+        while true do
+            task.wait(60)
+            persist_state()
+        end
+    end)
+end
+
+local API = {
+    cfg    = CFG,
+    state  = S,
+    start  = start,
+    refind = function() S.weapon_remote = find_weapon_remote() return S.weapon_remote end,
+    stats  = function()
+        return {
+            phase = S.phase, armed = S.armed,
+            blocked = S.blocked, adapt_scale = S.adapt_scale,
+            suspicious = S.suspicious, kicks = #S.kick_events,
+            canaries = S.canary_sent,
+            weapon = S.weapon_remote and S.weapon_remote.Name,
+        }
+    end,
+}
+
+_G.NYX_AC = API
+start()
+return API
+-- 1. core
+loadstring(game:HttpGet("<host>/nyx_ac_core.lua"))()
+
+-- 2. wait for core to arm (12s grace)
+repeat task.wait(0.2) until _G.NYX_AC and _G.NYX_AC.state.phase == "armed"
+
+-- 3. legit layer
+loadstring(game:HttpGet("<host>/nyx_ac_legit.lua"))()
